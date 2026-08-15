@@ -493,6 +493,21 @@ func runDeaconStart(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
+type deaconRespawnConfigurer interface {
+	SetRemainOnExit(session string, on bool) error
+	SetAutoRespawnHook(session string) error
+}
+
+func enableDeaconAutoRespawn(t deaconRespawnConfigurer, sessionName string) error {
+	if err := t.SetRemainOnExit(sessionName, true); err != nil {
+		return fmt.Errorf("setting remain-on-exit: %w", err)
+	}
+	if err := t.SetAutoRespawnHook(sessionName); err != nil {
+		return fmt.Errorf("setting auto-respawn hook: %w", err)
+	}
+	return nil
+}
+
 // startDeaconSession creates and initializes the Deacon tmux session.
 func startDeaconSession(t *tmux.Tmux, sessionName, agentOverride string) error {
 	// Find workspace root
@@ -543,12 +558,13 @@ func startDeaconSession(t *tmux.Tmux, sessionName, agentOverride string) error {
 	// Compute env vars BEFORE creating the session so they reach the agent's
 	// subprocesses (e.g., bd) via tmux -e flags. SetEnvironment after creation
 	// only affects newly spawned panes, not the running pane's tree (gt-neycp).
-	envVars := config.AgentEnv(config.AgentEnvConfig{
-		Role:             "deacon",
-		TownRoot:         townRoot,
-		RuntimeConfigDir: runtimeConfigDir,
-		Agent:            agentOverride,
-	})
+	envVars := buildDeaconSessionEnv(
+		townRoot,
+		runtimeConfigDir,
+		sessionName,
+		agentOverride,
+		runtimeConfig,
+	)
 
 	// Create session with command and env vars via -e flags so the initial
 	// shell (and subprocesses Claude spawns) inherit them from the start.
@@ -575,6 +591,10 @@ func startDeaconSession(t *tmux.Tmux, sessionName, agentOverride string) error {
 
 	// Accept startup dialogs (workspace trust + bypass permissions) if they appear.
 	_ = t.AcceptStartupDialogs(sessionName)
+
+	if err := enableDeaconAutoRespawn(t, sessionName); err != nil {
+		style.PrintWarning("could not configure auto-respawn for deacon: %v", err)
+	}
 
 	time.Sleep(constants.ShutdownNotifyDelay)
 
