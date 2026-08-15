@@ -2501,6 +2501,28 @@ func BuildStartupCommandWithAgentOverride(envVars map[string]string, rigPath, pr
 		}
 	}
 
+	return BuildStartupCommandFromRuntimeConfig(envVars, rigPath, prompt, agentOverride, rc)
+}
+
+// BuildStartupCommandFromRuntimeConfig builds a startup command from an already
+// resolved runtime. Callers that need command and tmux metadata to share one
+// resolution result should use this instead of resolving through
+// BuildStartupCommandWithAgentOverride a second time.
+func BuildStartupCommandFromRuntimeConfig(
+	envVars map[string]string,
+	rigPath, prompt, agentOverride string,
+	rc *RuntimeConfig,
+) (string, error) {
+	if rc == nil {
+		return "", errors.New("runtime config is nil")
+	}
+
+	role := ExtractSimpleRole(envVars["GT_ROLE"])
+	townRoot := envVars["GT_ROOT"]
+	if rigPath != "" {
+		townRoot = filepath.Dir(rigPath)
+	}
+
 	// Ensure Claude agents get --settings when their settings directory
 	// differs from the session working directory. This must run for ALL
 	// resolution paths (including agent overrides) — previously only the

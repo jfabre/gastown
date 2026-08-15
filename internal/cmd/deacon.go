@@ -493,19 +493,16 @@ func runDeaconStart(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-type deaconRespawnConfigurer interface {
+type deaconStartupTmux interface {
+	NewSessionWithCommandAndEnv(name, workDir, command string, env map[string]string) error
 	SetRemainOnExit(session string, on bool) error
 	SetAutoRespawnHook(session string) error
-}
-
-func enableDeaconAutoRespawn(t deaconRespawnConfigurer, sessionName string) error {
-	if err := t.SetRemainOnExit(sessionName, true); err != nil {
-		return fmt.Errorf("setting remain-on-exit: %w", err)
-	}
-	if err := t.SetAutoRespawnHook(sessionName); err != nil {
-		return fmt.Errorf("setting auto-respawn hook: %w", err)
-	}
-	return nil
+	GetPaneID(session string) (string, error)
+	SetEnvironment(session, key, value string) error
+	ConfigureGasTownSession(session string, theme *tmux.Theme, rig, worker, role string) error
+	WaitForCommand(session string, excludeCommands []string, timeout time.Duration) error
+	KillSessionWithProcesses(session string) error
+	AcceptStartupDialogs(session string) error
 }
 
 // startDeaconSession creates and initializes the Deacon tmux session.
@@ -532,77 +529,96 @@ func startDeaconSession(t *tmux.Tmux, sessionName, agentOverride string) error {
 		runtimeConfigDir = os.Getenv("CLAUDE_CONFIG_DIR")
 	}
 
-	// Ensure runtime settings exist (autonomous role needs mail in SessionStart)
-	runtimeConfig := config.ResolveRoleAgentConfig("deacon", townRoot, deaconDir)
-	if err := runtime.EnsureSettingsForRole(deaconDir, deaconDir, "deacon", runtimeConfig); err != nil {
-		return fmt.Errorf("ensuring runtime settings: %w", err)
-	}
-
 	initialPrompt := session.BuildStartupPrompt(session.BeaconConfig{
 		Recipient: "deacon",
 		Sender:    "daemon",
 		Topic:     "patrol",
 	}, "I am Deacon. First run `gt deacon heartbeat`. Then check gt hook, and if it is empty run `gt sling mol-deacon-patrol deacon`, then execute the hook it creates.")
-	startupCmd, err := config.BuildStartupCommandFromConfig(config.AgentEnvConfig{
-		Role:             "deacon",
-		TownRoot:         townRoot,
-		RuntimeConfigDir: runtimeConfigDir,
-		Prompt:           initialPrompt,
-		Topic:            "patrol",
-		SessionName:      sessionName,
-	}, "", initialPrompt, agentOverride)
-	if err != nil {
-		return fmt.Errorf("building startup command: %w", err)
-	}
-
-	// Compute env vars BEFORE creating the session so they reach the agent's
-	// subprocesses (e.g., bd) via tmux -e flags. SetEnvironment after creation
-	// only affects newly spawned panes, not the running pane's tree (gt-neycp).
-	envVars := buildDeaconSessionEnv(
-		townRoot,
-		runtimeConfigDir,
-		sessionName,
-		agentOverride,
-		runtimeConfig,
-	)
-
-	// Create session with command and env vars via -e flags so the initial
-	// shell (and subprocesses Claude spawns) inherit them from the start.
-	// See: https://github.com/anthropics/gastown/issues/280 (race condition fix)
 	fmt.Println("Starting Deacon session...")
-	if err := t.NewSessionWithCommandAndEnv(sessionName, deaconDir, startupCmd, envVars); err != nil {
-		return fmt.Errorf("creating session: %w", err)
-	}
-
-	// Record agent's pane_id for ZFC-compliant liveness checks (gt-qmsx).
-	if paneID, err := t.GetPaneID(sessionName); err == nil {
-		_ = t.SetEnvironment(sessionName, "GT_PANE_ID", paneID)
-	}
-
-	// Apply Deacon theme (non-fatal: theming failure doesn't affect operation)
-	// Note: ConfigureGasTownSession includes cycle bindings
-	theme := tmux.ResolveSessionTheme(townRoot, "", "deacon", "")
-	_ = t.ConfigureGasTownSession(sessionName, theme, "", "Deacon", "health-check")
-
-	// Wait for Claude to start
-	if err := t.WaitForCommand(sessionName, constants.SupportedShells, constants.ClaudeStartTimeout); err != nil {
-		return fmt.Errorf("waiting for deacon to start: %w", err)
-	}
-
-	// Accept startup dialogs (workspace trust + bypass permissions) if they appear.
-	_ = t.AcceptStartupDialogs(sessionName)
-
-	if err := enableDeaconAutoRespawn(t, sessionName); err != nil {
-		style.PrintWarning("could not configure auto-respawn for deacon: %v", err)
+	var startup *deaconStartup
+	if err := createDeaconSession(t, func() (*deaconStartup, error) {
+		prepared, err := prepareDeaconStartup(
+			townRoot,
+			deaconDir,
+			runtimeConfigDir,
+			sessionName,
+			agentOverride,
+			initialPrompt,
+			nil,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if err := runtime.EnsureSettingsForRole(
+			deaconDir,
+			deaconDir,
+			"deacon",
+			prepared.runtimeConfig,
+		); err != nil {
+			return nil, fmt.Errorf("ensuring runtime settings: %w", err)
+		}
+		startup = prepared
+		return prepared, nil
+	}); err != nil {
+		return err
 	}
 
 	time.Sleep(constants.ShutdownNotifyDelay)
 
-	deaconTownRoot, _ := workspace.FindFromCwdOrError()
-	runtimeCfg := config.ResolveRoleAgentConfig("deacon", deaconTownRoot, "")
-	_ = runtime.RunStartupFallback(t, sessionName, "deacon", runtimeCfg)
+	_ = runtime.RunStartupFallback(t, sessionName, "deacon", startup.runtimeConfig)
 	startDeaconNudgePoller(townRoot, sessionName)
 
+	return nil
+}
+
+func createDeaconSession(
+	t deaconStartupTmux,
+	prepare func() (*deaconStartup, error),
+) error {
+	startup, err := prepare()
+	if err != nil {
+		return err
+	}
+
+	if err := t.NewSessionWithCommandAndEnv(
+		startup.sessionName,
+		startup.deaconDir,
+		startup.command,
+		startup.env,
+	); err != nil {
+		return fmt.Errorf("creating session: %w", err)
+	}
+
+	if err := t.SetRemainOnExit(startup.sessionName, true); err != nil {
+		style.PrintWarning("could not set remain-on-exit for deacon: %v", err)
+	}
+	if err := t.SetAutoRespawnHook(startup.sessionName); err != nil {
+		style.PrintWarning("could not configure auto-respawn for deacon: %v", err)
+	}
+
+	if paneID, err := t.GetPaneID(startup.sessionName); err == nil {
+		_ = t.SetEnvironment(startup.sessionName, "GT_PANE_ID", paneID)
+	}
+
+	theme := tmux.ResolveSessionTheme(startup.townRoot, "", "deacon", "")
+	_ = t.ConfigureGasTownSession(
+		startup.sessionName,
+		theme,
+		"",
+		"Deacon",
+		"health-check",
+	)
+
+	if err := t.WaitForCommand(
+		startup.sessionName,
+		constants.SupportedShells,
+		constants.ClaudeStartTimeout,
+	); err != nil {
+		_ = t.KillSessionWithProcesses(startup.sessionName)
+		return fmt.Errorf("waiting for deacon to start: %w", err)
+	}
+
+	_ = t.AcceptStartupDialogs(startup.sessionName)
 	return nil
 }
 
